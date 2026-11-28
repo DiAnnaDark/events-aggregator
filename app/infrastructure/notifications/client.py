@@ -1,3 +1,5 @@
+from urllib.parse import urljoin
+
 import httpx
 
 
@@ -13,7 +15,7 @@ class CapashinoClient:
         if not api_key.strip():
             raise ValueError("Capashino API key is required")
 
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url.rstrip("/") + "/"
         self._api_key = api_key
         self._client = client
         self._timeout = timeout
@@ -32,7 +34,7 @@ class CapashinoClient:
             raise ValueError("Notification identifiers are required")
 
         response = await self._client.post(
-            f"{self._base_url}/api/notifications",
+            urljoin(self._base_url, "api/notifications"),
             json={
                 "message": message,
                 "reference_id": reference_id,

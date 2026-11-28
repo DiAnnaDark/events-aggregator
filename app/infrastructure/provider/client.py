@@ -1,5 +1,6 @@
 from datetime import date
 from typing import Any
+from urllib.parse import urljoin
 from uuid import UUID
 
 import httpx
@@ -17,7 +18,7 @@ class EventsProviderClient:
         if not api_key.strip():
             raise ValueError("Events Provider API key is required")
 
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url.rstrip("/") + "/"
         self._api_key = api_key
         self._client = client
         self._timeout = timeout
@@ -34,7 +35,7 @@ class EventsProviderClient:
             params["cursor"] = cursor
 
         response = await self._client.get(
-            f"{self._base_url}/api/events/",
+            urljoin(self._base_url, "api/events/"),
             params=params,
             headers={"x-api-key": self._api_key},
             timeout=self._timeout,
@@ -60,7 +61,7 @@ class EventsProviderClient:
         event_id: UUID,
     ) -> list[str]:
         response = await self._client.get(
-            f"{self._base_url}/api/events/{event_id}/seats/",
+            urljoin(self._base_url, f"api/events/{event_id}/seats/"),
             headers={"x-api-key": self._api_key},
             timeout=self._timeout,
         )
@@ -88,7 +89,7 @@ class EventsProviderClient:
         seat: str,
     ) -> UUID:
         response = await self._client.post(
-            f"{self._base_url}/api/events/{event_id}/register/",
+            urljoin(self._base_url, f"api/events/{event_id}/register/"),
             json={
                 "first_name": first_name,
                 "last_name": last_name,
@@ -121,7 +122,7 @@ class EventsProviderClient:
     ) -> None:
         response = await self._client.request(
             "DELETE",
-            f"{self._base_url}/api/events/{event_id}/unregister/",
+            urljoin(self._base_url, f"api/events/{event_id}/unregister/"),
             json={"ticket_id": str(ticket_id)},
             headers={"x-api-key": self._api_key},
             timeout=self._timeout,
