@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.tickets import create_ticket
+from app.application.events.seats_service import SeatsService
 from app.application.tickets.registration_service import (
     EventNotFound,
     ProviderRegistrationRejected,
@@ -206,6 +207,75 @@ def test_seat_lookup_failure_does_not_reserve_ticket() -> None:
         asyncio.run(scenario.service.register(scenario.request))
 
     scenario.store.reserve_registration.assert_not_awaited()
+    scenario.provider.register.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["timeout", "connection", 404, 500, "invalid_response"],
+)
+def test_real_seats_service_failure(
+    failure: str | int,
+) -> None:
+    scenario = make_scenario()
+
+    request = httpx.Request(
+        "GET",
+        "http://provider.invalid/seats/",
+    )
+
+    if failure == "timeout":
+        error = httpx.ReadTimeout(
+            "Provider timeout",
+            request=request,
+        )
+    elif failure == "connection":
+        error = httpx.ConnectError(
+            "Connection failed",
+            request=request,
+        )
+    elif isinstance(failure, int):
+        error = httpx.HTTPStatusError(
+            "Provider HTTP error",
+            request=request,
+            response=httpx.Response(
+                failure,
+                request=request,
+            ),
+        )
+    else:
+        error = ValueError("Invalid provider response")
+
+    seats_provider = SimpleNamespace(
+        seats=AsyncMock(side_effect=error),
+    )
+
+    service = TicketRegistrationService(
+        events=scenario.events,
+        seats=SeatsService(seats_provider),
+        provider=scenario.provider,
+        store=scenario.store,
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(create_ticket(scenario.request, service))
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == ("Seat availability is temporarily unavailable")
+    assert isinstance(
+        exc_info.value.__cause__,
+        SeatLookupUnavailable,
+    )
+
+    seats_provider.seats.assert_awaited_once_with(
+        event_id=scenario.request.event_id,
+    )
+
+    scenario.store.reserve_registration.assert_not_awaited()
+    scenario.store.mark_registration_in_flight.assert_not_awaited()
+    scenario.store.finish_registration_success.assert_not_awaited()
+    scenario.store.record_registration_error.assert_not_awaited()
     scenario.provider.register.assert_not_awaited()
 
 

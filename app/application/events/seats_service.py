@@ -5,6 +5,28 @@ from time import monotonic
 from typing import Protocol
 from uuid import UUID
 
+import httpx
+
+
+class SeatsLookupError(Exception):
+    pass
+
+
+class SeatsLookupTimeout(SeatsLookupError):
+    pass
+
+
+class SeatsEventNotFound(SeatsLookupError):
+    pass
+
+
+class SeatsProviderError(SeatsLookupError):
+    pass
+
+
+class SeatsProviderUnavailable(SeatsLookupError):
+    pass
+
 
 class SeatsProvider(Protocol):
     async def seats(self, *, event_id: UUID) -> list[str]: ...
@@ -46,7 +68,24 @@ class SeatsService:
             if cached is not None and self._clock() < cached.expires_at:
                 return list(cached.seats)
 
-            seats = await self._provider.seats(event_id=event_id)
+            try:
+                seats = await self._provider.seats(event_id=event_id)
+
+            except httpx.TimeoutException as error:
+                raise SeatsLookupTimeout("Events Provider timeout") from error
+
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code == 404:
+                    raise SeatsEventNotFound(
+                        "Event not found in Events Provider"
+                    ) from error
+
+                raise SeatsProviderError("Events Provider returned an error") from error
+
+            except (httpx.RequestError, ValueError) as error:
+                raise SeatsProviderUnavailable(
+                    "Events Provider is unavailable"
+                ) from error
 
             self._cache[event_id] = CacheEntry(
                 seats=tuple(seats),

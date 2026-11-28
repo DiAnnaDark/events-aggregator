@@ -3,9 +3,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
+import httpx
 import pytest
 
-from app.application.events.seats_service import SeatsService
+from app.application.events.seats_service import (
+    SeatsEventNotFound,
+    SeatsLookupError,
+    SeatsLookupTimeout,
+    SeatsProviderError,
+    SeatsProviderUnavailable,
+    SeatsService,
+)
 
 EVENT_ID = UUID("550e8400-e29b-41d4-a716-446655440000")
 OTHER_EVENT_ID = UUID("650e8400-e29b-41d4-a716-446655440001")
@@ -185,3 +193,65 @@ def test_cache_rejects_invalid_ttl(ttl: float) -> None:
             provider,
             ttl_seconds=ttl,
         )
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_exception"),
+    [
+        ("timeout", SeatsLookupTimeout),
+        ("connection", SeatsProviderUnavailable),
+        (404, SeatsEventNotFound),
+        (500, SeatsProviderError),
+        ("invalid_response", SeatsProviderUnavailable),
+    ],
+)
+def test_provider_errors_are_translated(
+    failure: str | int,
+    expected_exception: type[SeatsLookupError],
+) -> None:
+    async def scenario() -> None:
+        request = httpx.Request(
+            "GET",
+            "http://provider.invalid/seats/",
+        )
+
+        if failure == "timeout":
+            error = httpx.ReadTimeout(
+                "Provider timeout",
+                request=request,
+            )
+        elif failure == "connection":
+            error = httpx.ConnectError(
+                "Connection failed",
+                request=request,
+            )
+        elif isinstance(failure, int):
+            error = httpx.HTTPStatusError(
+                "Provider HTTP error",
+                request=request,
+                response=httpx.Response(
+                    failure,
+                    request=request,
+                ),
+            )
+        else:
+            error = ValueError("Invalid provider response")
+
+        provider = SimpleNamespace(
+            seats=AsyncMock(side_effect=[error, ["A1"]]),
+        )
+
+        service = SeatsService(provider)
+
+        with pytest.raises(expected_exception) as exc_info:
+            await service.get_available_seats(EVENT_ID)
+
+        assert isinstance(exc_info.value, SeatsLookupError)
+        assert exc_info.value.__cause__ is error
+
+        seats = await service.get_available_seats(EVENT_ID)
+
+        assert seats == ["A1"]
+        assert provider.seats.await_count == 2
+
+    asyncio.run(scenario())

@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import httpx
 
 from app.application.events.schemas import EventDetail
+from app.application.events.seats_service import SeatsLookupError
 from app.application.tickets.schemas import TicketCreate
 from app.core.enums import EventStatus, OperationStatus
 
@@ -203,7 +204,7 @@ class TicketRegistrationService:
 
         try:
             available_seats = await self._seats.get_available_seats(request.event_id)
-        except (httpx.HTTPError, ValueError) as error:
+        except (SeatsLookupError, httpx.HTTPError, ValueError) as error:
             raise SeatLookupUnavailable("Unable to check available seats") from error
 
         if request.seat not in available_seats:
