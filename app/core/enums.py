@@ -31,6 +31,7 @@ class SyncStatus(StrEnum):
 
 class OutboxStatus(StrEnum):
     PENDING = "pending"
+    PROCESSING = "processing"
     SENT = "sent"
 
 
