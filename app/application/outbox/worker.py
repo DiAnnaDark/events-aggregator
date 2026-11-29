@@ -9,11 +9,15 @@ from app.core.enums import OutboxEventType
 
 logger = logging.getLogger(__name__)
 
+CLAIM_LEASE_SECONDS = 60
+NOTIFICATION_TIMEOUT_SECONDS = 30.0
+
 
 class OutboxEvent(Protocol):
     id: UUID
     event_type: OutboxEventType | str
     payload: dict[str, object]
+    claim_token: UUID | None
 
 
 class PendingOutboxStore(Protocol):
@@ -22,7 +26,18 @@ class PendingOutboxStore(Protocol):
         limit: int = 100,
     ) -> Sequence[OutboxEvent]: ...
 
-    async def mark_sent(self, event_id: UUID) -> None: ...
+    async def claim_next(
+        self,
+        *,
+        lease_seconds: int,
+    ) -> OutboxEvent | None: ...
+
+    async def mark_sent(
+        self,
+        event_id: UUID,
+        *,
+        claim_token: UUID,
+    ) -> bool: ...
 
 
 class NotificationSender(Protocol):
@@ -76,15 +91,30 @@ class OutboxWorker:
         self._task = None
 
     async def run_once(self) -> int:
-        pending = await self._store.get_pending(
-            limit=self._batch_size,
-        )
-
         if self._sender is None:
+            pending = await self._store.get_pending(
+                limit=self._batch_size,
+            )
             return len(pending)
 
-        for event in pending:
+        processed = 0
+
+        for _ in range(self._batch_size):
+            event = await self._store.claim_next(
+                lease_seconds=CLAIM_LEASE_SECONDS,
+            )
+
+            if event is None:
+                break
+
+            processed += 1
+
             try:
+                claim_token = event.claim_token
+
+                if claim_token is None:
+                    raise RuntimeError("Claimed outbox event has no claim token")
+
                 if event.event_type != OutboxEventType.TICKET_PURCHASED:
                     logger.error(
                         "Unsupported outbox event type: %s",
@@ -107,13 +137,25 @@ class OutboxWorker:
                     )
                     continue
 
-                await self._sender.send(
-                    message=message,
-                    reference_id=ticket_id,
-                    idempotency_key=str(event.id),
+                async with asyncio.timeout(
+                    NOTIFICATION_TIMEOUT_SECONDS,
+                ):
+                    await self._sender.send(
+                        message=message,
+                        reference_id=ticket_id,
+                        idempotency_key=str(event.id),
+                    )
+
+                marked = await self._store.mark_sent(
+                    event.id,
+                    claim_token=claim_token,
                 )
 
-                await self._store.mark_sent(event.id)
+                if not marked:
+                    logger.warning(
+                        "Outbox claim lost for event %s",
+                        event.id,
+                    )
 
             except asyncio.CancelledError:
                 raise
@@ -123,7 +165,7 @@ class OutboxWorker:
                     event.id,
                 )
 
-        return len(pending)
+        return processed
 
     async def _run(self) -> None:
         while True:

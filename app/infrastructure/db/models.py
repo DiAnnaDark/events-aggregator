@@ -295,8 +295,20 @@ class Outbox(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'sent')",
+            "status IN ('pending', 'processing', 'sent')",
             name="ck_outbox_status",
+        ),
+        CheckConstraint(
+            "(status = 'processing' AND claim_token IS NOT NULL "
+            "AND locked_until IS NOT NULL) OR "
+            "(status <> 'processing' AND claim_token IS NULL "
+            "AND locked_until IS NULL)",
+            name="ck_outbox_claim",
+        ),
+        Index(
+            "ix_outbox_processing_locked_until",
+            "locked_until",
+            postgresql_where=text("status = 'processing'"),
         ),
         Index(
             "ix_outbox_pending_created_at_id",
@@ -327,4 +339,13 @@ class Outbox(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
+    )
+
+    claim_token: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+    )
+
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
