@@ -26,7 +26,7 @@ from app.core.enums import (
         ),
         (OperationType, {"register", "cancel"}),
         (SyncStatus, {"never_run", "running", "success", "failed"}),
-        (OutboxStatus, {"pending", "processing", "sent"}),
+        (OutboxStatus, {"pending", "processing", "sent", "failed"}),
         (OutboxEventType, {"ticket_purchased"}),
         (EventStatus, {"new", "published", "finished", "registration_closed"}),
     ],

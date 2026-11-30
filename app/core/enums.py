@@ -33,6 +33,7 @@ class OutboxStatus(StrEnum):
     PENDING = "pending"
     PROCESSING = "processing"
     SENT = "sent"
+    FAILED = "failed"
 
 
 class OutboxEventType(StrEnum):

@@ -295,8 +295,20 @@ class Outbox(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'processing', 'sent')",
+            "status IN ('pending', 'processing', 'sent', 'failed')",
             name="ck_outbox_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_outbox_attempt_count",
+        ),
+        CheckConstraint(
+            "status = 'pending' OR next_attempt_at IS NULL",
+            name="ck_outbox_next_attempt",
+        ),
+        CheckConstraint(
+            "status <> 'failed' OR last_error IS NOT NULL",
+            name="ck_outbox_failed_error",
         ),
         CheckConstraint(
             "(status = 'processing' AND claim_token IS NOT NULL "
@@ -304,6 +316,13 @@ class Outbox(Base):
             "(status <> 'processing' AND claim_token IS NULL "
             "AND locked_until IS NULL)",
             name="ck_outbox_claim",
+        ),
+        Index(
+            "ix_outbox_pending_next_attempt",
+            "next_attempt_at",
+            "created_at",
+            "id",
+            postgresql_where=text("status = 'pending'"),
         ),
         Index(
             "ix_outbox_processing_locked_until",
@@ -347,5 +366,21 @@ class Outbox(Base):
 
     locked_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
+        nullable=True,
+    )
+
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    last_error: Mapped[str | None] = mapped_column(
+        Text,
         nullable=True,
     )
