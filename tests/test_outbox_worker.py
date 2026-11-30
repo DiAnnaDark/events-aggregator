@@ -3,6 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
 
+import pytest
+
 from app.application.outbox.worker import OutboxWorker
 
 
@@ -95,6 +97,7 @@ def test_worker_sends_notification_and_marks_sent() -> None:
         event = SimpleNamespace(
             id=event_id,
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Билет успешно куплен",
@@ -104,6 +107,7 @@ def test_worker_sends_notification_and_marks_sent() -> None:
 
         store = SimpleNamespace(
             claim_next=AsyncMock(side_effect=[event, None]),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=True),
         )
         sender = SimpleNamespace(send=AsyncMock())
@@ -117,6 +121,7 @@ def test_worker_sends_notification_and_marks_sent() -> None:
         result = await worker.run_once()
 
         assert result == 1
+        store.record_failure.assert_not_awaited()
 
         sender.send.assert_awaited_once_with(
             message="Билет успешно куплен",
@@ -140,6 +145,7 @@ def test_worker_retries_notification_with_same_key() -> None:
         event = SimpleNamespace(
             id=event_id,
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Билет успешно куплен",
@@ -147,12 +153,15 @@ def test_worker_retries_notification_with_same_key() -> None:
             },
         )
 
-        recovered = SimpleNamespace(**(vars(event) | {"claim_token": uuid4()}))
+        recovered = SimpleNamespace(
+            **(vars(event) | {"claim_token": uuid4(), "attempt_count": 2})
+        )
 
         store = SimpleNamespace(
             claim_next=AsyncMock(
                 side_effect=[event, None, recovered, None],
             ),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=True),
         )
 
@@ -171,7 +180,16 @@ def test_worker_retries_notification_with_same_key() -> None:
 
         store.mark_sent.assert_not_awaited()
 
+        store.record_failure.assert_awaited_once_with(
+            event_id,
+            claim_token=event.claim_token,
+            error="notification_send_failed",
+            retry_delay_seconds=30,
+        )
+
         await worker.run_once()
+
+        assert store.record_failure.await_count == 1
 
         expected_call = call(
             message="Билет успешно куплен",
@@ -192,19 +210,36 @@ def test_worker_retries_notification_with_same_key() -> None:
     asyncio.run(scenario())
 
 
-def test_worker_skips_invalid_payload() -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"message": "Test notification"},
+        {"ticket_id": "ticket-123"},
+        {"message": "", "ticket_id": "ticket-123"},
+        {"message": "Test notification", "ticket_id": ""},
+        {"message": 123, "ticket_id": "ticket-123"},
+        {"message": "Test notification", "ticket_id": 123},
+        [],
+        None,
+        "invalid payload",
+    ],
+)
+def test_worker_skips_invalid_payload(
+    payload: object,
+) -> None:
     async def scenario() -> None:
         event = SimpleNamespace(
             id=uuid4(),
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
-            payload={
-                "message": "Билет успешно куплен",
-            },
+            payload=payload,
         )
 
         store = SimpleNamespace(
             claim_next=AsyncMock(side_effect=[event, None]),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=True),
         )
         sender = SimpleNamespace(send=AsyncMock())
@@ -217,6 +252,13 @@ def test_worker_skips_invalid_payload() -> None:
         sender.send.assert_not_awaited()
         store.mark_sent.assert_not_awaited()
 
+        store.record_failure.assert_awaited_once_with(
+            event.id,
+            claim_token=event.claim_token,
+            error="invalid_payload",
+            retry_delay_seconds=None,
+        )
+
     asyncio.run(scenario())
 
 
@@ -228,6 +270,7 @@ def test_worker_retries_when_mark_sent_fails() -> None:
         event = SimpleNamespace(
             id=event_id,
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Билет успешно куплен",
@@ -235,12 +278,15 @@ def test_worker_retries_when_mark_sent_fails() -> None:
             },
         )
 
-        recovered = SimpleNamespace(**(vars(event) | {"claim_token": uuid4()}))
+        recovered = SimpleNamespace(
+            **(vars(event) | {"claim_token": uuid4(), "attempt_count": 2})
+        )
 
         store = SimpleNamespace(
             claim_next=AsyncMock(
                 side_effect=[event, None, recovered, None],
             ),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(
                 side_effect=[
                     RuntimeError("Database unavailable"),
@@ -256,8 +302,11 @@ def test_worker_retries_when_mark_sent_fails() -> None:
         await worker.run_once()
 
         assert store.mark_sent.await_count == 1
+        store.record_failure.assert_not_awaited()
 
         await worker.run_once()
+
+        store.record_failure.assert_not_awaited()
 
         expected_call = call(
             message="Билет успешно куплен",
@@ -283,6 +332,7 @@ def test_worker_skips_unknown_event_and_processes_next() -> None:
         unknown_event = SimpleNamespace(
             id=uuid4(),
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="unknown_event",
             payload={},
         )
@@ -290,6 +340,7 @@ def test_worker_skips_unknown_event_and_processes_next() -> None:
         valid_event = SimpleNamespace(
             id=uuid4(),
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Билет успешно куплен",
@@ -299,6 +350,7 @@ def test_worker_skips_unknown_event_and_processes_next() -> None:
 
         store = SimpleNamespace(
             claim_next=AsyncMock(side_effect=[unknown_event, valid_event, None]),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=True),
         )
 
@@ -308,6 +360,13 @@ def test_worker_skips_unknown_event_and_processes_next() -> None:
         result = await worker.run_once()
 
         assert result == 2
+
+        store.record_failure.assert_awaited_once_with(
+            unknown_event.id,
+            claim_token=unknown_event.claim_token,
+            error="unknown_event_type",
+            retry_delay_seconds=None,
+        )
 
         sender.send.assert_awaited_once_with(
             message=valid_event.payload["message"],
@@ -328,6 +387,7 @@ def test_worker_notification_timeout() -> None:
         event = SimpleNamespace(
             id=uuid4(),
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Test notification",
@@ -345,6 +405,7 @@ def test_worker_notification_timeout() -> None:
 
         store = SimpleNamespace(
             claim_next=AsyncMock(side_effect=[event, None]),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=True),
         )
 
@@ -371,6 +432,13 @@ def test_worker_notification_timeout() -> None:
         assert sender.send.await_count == 1
         store.mark_sent.assert_not_awaited()
 
+        store.record_failure.assert_awaited_once_with(
+            event.id,
+            claim_token=event.claim_token,
+            error="notification_send_failed",
+            retry_delay_seconds=30,
+        )
+
     asyncio.run(scenario())
 
 
@@ -379,6 +447,7 @@ def test_worker_stop_during_notification() -> None:
         event = SimpleNamespace(
             id=uuid4(),
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Test notification",
@@ -399,6 +468,7 @@ def test_worker_stop_during_notification() -> None:
 
         store = SimpleNamespace(
             claim_next=AsyncMock(return_value=event),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=True),
         )
 
@@ -428,6 +498,7 @@ def test_worker_stop_during_notification() -> None:
         assert sender.send.await_count == 1
         assert store.claim_next.await_count == 1
         store.mark_sent.assert_not_awaited()
+        store.record_failure.assert_not_awaited()
 
     asyncio.run(scenario())
 
@@ -437,6 +508,7 @@ def test_worker_logs_lost_claim() -> None:
         event = SimpleNamespace(
             id=uuid4(),
             claim_token=uuid4(),
+            attempt_count=1,
             event_type="ticket_purchased",
             payload={
                 "message": "Test notification",
@@ -446,6 +518,7 @@ def test_worker_logs_lost_claim() -> None:
 
         store = SimpleNamespace(
             claim_next=AsyncMock(side_effect=[event, None]),
+            record_failure=AsyncMock(return_value=True),
             mark_sent=AsyncMock(return_value=False),
         )
 
@@ -475,3 +548,126 @@ def test_worker_logs_lost_claim() -> None:
         )
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("attempt_count", "expected_delay"),
+    [
+        (1, 30),
+        (4, 240),
+        (5, None),
+    ],
+)
+def test_worker_applies_retry_policy(
+    attempt_count: int,
+    expected_delay: int | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        event = SimpleNamespace(
+            id=uuid4(),
+            claim_token=uuid4(),
+            event_type="ticket_purchased",
+            attempt_count=attempt_count,
+            payload={
+                "message": "Test notification",
+                "ticket_id": str(uuid4()),
+            },
+        )
+
+        store = SimpleNamespace(
+            claim_next=AsyncMock(side_effect=[event, None]),
+            mark_sent=AsyncMock(return_value=True),
+            record_failure=AsyncMock(return_value=True),
+        )
+
+        sender = SimpleNamespace(
+            send=AsyncMock(
+                side_effect=RuntimeError(
+                    "Sensitive exception details",
+                ),
+            ),
+        )
+
+        worker = OutboxWorker(
+            store=store,
+            sender=sender,
+        )
+
+        result = await worker.run_once()
+
+        assert result == 1
+
+        sender.send.assert_awaited_once_with(
+            message=event.payload["message"],
+            reference_id=event.payload["ticket_id"],
+            idempotency_key=str(event.id),
+        )
+
+        store.mark_sent.assert_not_awaited()
+
+        store.record_failure.assert_awaited_once_with(
+            event.id,
+            claim_token=event.claim_token,
+            error="notification_send_failed",
+            retry_delay_seconds=expected_delay,
+        )
+
+    asyncio.run(scenario())
+
+    assert "Outbox notification failed for event" in caplog.text
+    assert "Sensitive exception details" not in caplog.text
+
+
+def test_worker_safe_logging_when_record_failure_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        event = SimpleNamespace(
+            id=uuid4(),
+            claim_token=uuid4(),
+            event_type="ticket_purchased",
+            attempt_count=1,
+            payload={
+                "message": "Test notification",
+                "ticket_id": str(uuid4()),
+            },
+        )
+
+        store = SimpleNamespace(
+            claim_next=AsyncMock(side_effect=[event, None]),
+            mark_sent=AsyncMock(return_value=True),
+            record_failure=AsyncMock(
+                side_effect=RuntimeError("Database unavailable"),
+            ),
+        )
+
+        sender = SimpleNamespace(
+            send=AsyncMock(
+                side_effect=RuntimeError(
+                    "Sensitive sender exception details",
+                ),
+            ),
+        )
+
+        worker = OutboxWorker(
+            store=store,
+            sender=sender,
+        )
+
+        assert await worker.run_once() == 1
+
+        sender.send.assert_awaited_once()
+        store.mark_sent.assert_not_awaited()
+
+        store.record_failure.assert_awaited_once_with(
+            event.id,
+            claim_token=event.claim_token,
+            error="notification_send_failed",
+            retry_delay_seconds=30,
+        )
+
+    asyncio.run(scenario())
+
+    assert "Database unavailable" in caplog.text
+    assert "Sensitive sender exception details" not in caplog.text
