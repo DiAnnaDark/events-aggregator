@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from sqlalchemy import event, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
@@ -16,20 +17,35 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.api.tickets import get_ticket_cancellation_service
+from app.application.outbox.worker import OutboxWorker
 from app.application.tickets.cancellation_service import TicketCancellationService
 from app.application.tickets.registration_service import TicketRegistrationService
 from app.application.tickets.schemas import TicketCreate
+from app.core.enums import (
+    EventStatus,
+    OperationStatus,
+    OperationType,
+    OutboxEventType,
+    OutboxStatus,
+    SyncStatus,
+    TicketStatus,
+)
 from app.infrastructure.db.base import Base
 from app.infrastructure.db.models import (
     Event,
     Outbox,
     Place,
+    SyncState,
     Ticket,
     TicketOperation,
 )
 from app.infrastructure.db.outbox_store import PostgresOutboxStore
+from app.infrastructure.db.sync_state_repository import (
+    PostgresSyncStateRepository,
+)
 from app.infrastructure.db.ticket_repository import TicketStateConflict
 from app.infrastructure.db.ticket_store import PostgresTicketStore
 from app.main import create_app
@@ -184,8 +200,11 @@ def test_postgres_successful_registration() -> None:
                 assert operation is not None
 
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert ticket.provider_ticket_id == provider_ticket_id
+                assert operation.operation_type is OperationType.REGISTER
                 assert operation.status == "success"
+                assert operation.status is OperationStatus.SUCCESS
 
                 outbox_events = (
                     await session.scalars(
@@ -200,6 +219,7 @@ def test_postgres_successful_registration() -> None:
                 outbox_event = outbox_events[0]
 
                 assert outbox_event.event_type == "ticket_purchased"
+                assert outbox_event.event_type is OutboxEventType.TICKET_PURCHASED
                 assert outbox_event.status == "pending"
                 assert "Integration Test Event" in outbox_event.payload["message"]
 
@@ -265,8 +285,10 @@ def test_postgres_outbox_failure_rolls_back_registration() -> None:
                 assert operation is not None
 
                 assert ticket.status == "pending"
+                assert ticket.status is TicketStatus.PENDING
                 assert ticket.provider_ticket_id is None
                 assert operation.status == "in_flight"
+                assert operation.status is OperationStatus.IN_FLIGHT
 
                 outbox_count = await session.scalar(
                     select(func.count())
@@ -355,6 +377,7 @@ def test_postgres_failed_registration_releases_seat() -> None:
 
                 assert ticket is not None
                 assert ticket.status == "failed"
+                assert ticket.status is TicketStatus.FAILED
 
         finally:
             await engine.dispose()
@@ -409,7 +432,9 @@ def test_postgres_unknown_registration_keeps_seat() -> None:
                 assert operation is not None
 
                 assert ticket.status == "uncertain"
+                assert ticket.status is TicketStatus.UNCERTAIN
                 assert operation.status == "unknown"
+                assert operation.status is OperationStatus.UNKNOWN
 
         finally:
             await engine.dispose()
@@ -465,6 +490,7 @@ def test_postgres_transaction_rolls_back_on_conflict() -> None:
 
                 # The first UPDATE must have been rolled back.
                 assert operation.status == "in_flight"
+                assert operation.status is OperationStatus.IN_FLIGHT
 
         finally:
             await engine.dispose()
@@ -515,7 +541,9 @@ def test_postgres_stale_prepared_releases_seat() -> None:
                 assert operation is not None
 
                 assert ticket.status == "failed"
+                assert ticket.status is TicketStatus.FAILED
                 assert operation.status == "failed"
+                assert operation.status is OperationStatus.FAILED
                 assert operation.error_code == "stale_prepared"
 
             second, _, _ = await try_reserve(
@@ -579,6 +607,7 @@ def test_postgres_in_flight_cannot_be_expired() -> None:
 
                 assert operation is not None
                 assert operation.status == "in_flight"
+                assert operation.status is OperationStatus.IN_FLIGHT
 
         finally:
             await engine.dispose()
@@ -642,11 +671,14 @@ def test_postgres_prepare_cancellation() -> None:
                 assert operation is not None
 
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert ticket.provider_ticket_id is not None
 
                 assert operation.registration_id == ticket_id
                 assert operation.operation_type == "cancel"
+                assert operation.operation_type is OperationType.CANCEL
                 assert operation.status == "prepared"
+                assert operation.status is OperationStatus.PREPARED
 
         finally:
             await engine.dispose()
@@ -723,6 +755,7 @@ def test_postgres_pending_ticket_cannot_be_cancelled() -> None:
 
                 assert ticket is not None
                 assert ticket.status == "pending"
+                assert ticket.status is TicketStatus.PENDING
 
         finally:
             await engine.dispose()
@@ -802,8 +835,10 @@ def test_postgres_cancellation_state_transitions() -> None:
                 assert operation is not None
 
                 assert ticket.status == "cancelled"
+                assert ticket.status is TicketStatus.CANCELLED
                 assert ticket.cancelled_at is not None
                 assert operation.status == "success"
+                assert operation.status is OperationStatus.SUCCESS
                 assert operation.provider_http_status == 200
                 assert operation.finished_at is not None
 
@@ -845,7 +880,9 @@ def test_postgres_cancellation_cannot_finish_before_start() -> None:
                 )
 
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "prepared"
+                assert operation.status is OperationStatus.PREPARED
 
         finally:
             await engine.dispose()
@@ -933,6 +970,7 @@ def test_postgres_cancellation_start_checks_event_time() -> None:
                 )
 
                 assert operation.status == "prepared"
+                assert operation.status is OperationStatus.PREPARED
 
         finally:
             await engine.dispose()
@@ -987,6 +1025,7 @@ def test_postgres_cancellation_confirmation_rolls_back() -> None:
                 )
 
                 assert operation.status == "in_flight"
+                assert operation.status is OperationStatus.IN_FLIGHT
 
         finally:
             await engine.dispose()
@@ -1073,7 +1112,9 @@ def test_postgres_cancellation_failure_keeps_ticket_active() -> None:
                 assert ticket is not None
                 assert operation is not None
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "failed"
+                assert operation.status is OperationStatus.FAILED
 
             retry = await store.prepare_cancellation(
                 ticket_id=ticket_id,
@@ -1123,7 +1164,9 @@ def test_postgres_unknown_cancellation_blocks_retry() -> None:
                 assert ticket is not None
                 assert operation is not None
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "unknown"
+                assert operation.status is OperationStatus.UNKNOWN
 
             retry = await store.prepare_cancellation(
                 ticket_id=ticket_id,
@@ -1175,6 +1218,7 @@ def test_postgres_cancellation_error_requires_in_flight() -> None:
 
                 assert operation is not None
                 assert operation.status == "prepared"
+                assert operation.status is OperationStatus.PREPARED
 
         finally:
             await engine.dispose()
@@ -1216,7 +1260,9 @@ def test_postgres_aborted_prepared_cancellation_allows_retry() -> None:
                 assert ticket is not None
                 assert operation is not None
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "failed"
+                assert operation.status is OperationStatus.FAILED
                 assert operation.error_code == "cancellation_not_started"
 
             retry = await store.prepare_cancellation(
@@ -1283,7 +1329,9 @@ def test_postgres_in_flight_cancellation_cannot_be_aborted() -> None:
                 assert ticket is not None
                 assert operation is not None
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "in_flight"
+                assert operation.status is OperationStatus.IN_FLIGHT
 
         finally:
             await engine.dispose()
@@ -1364,6 +1412,7 @@ def test_http_cancellation_with_real_postgres() -> None:
 
                 assert ticket is not None
                 assert ticket.status == "cancelled"
+                assert ticket.status is TicketStatus.CANCELLED
                 assert ticket.cancelled_at is not None
                 assert operation_count == 1
 
@@ -1410,7 +1459,9 @@ def test_cleanup_releases_stale_prepared_registration() -> None:
                 )
 
                 assert ticket.status == "failed"
+                assert ticket.status is TicketStatus.FAILED
                 assert operation.status == "failed"
+                assert operation.status is OperationStatus.FAILED
                 assert operation.error_code == "stale_prepared"
 
             reserved_again, _, _ = await try_reserve(
@@ -1465,7 +1516,9 @@ def test_cleanup_closes_stale_prepared_cancellation() -> None:
                 )
 
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "failed"
+                assert operation.status is OperationStatus.FAILED
                 assert operation.error_code == "stale_prepared"
 
             assert await store.prepare_cancellation(
@@ -1515,7 +1568,9 @@ def test_cleanup_does_not_touch_in_flight() -> None:
                 )
 
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "in_flight"
+                assert operation.status is OperationStatus.IN_FLIGHT
 
         finally:
             await engine.dispose()
@@ -1566,7 +1621,9 @@ def test_cleanup_does_not_touch_unknown() -> None:
                 )
 
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert operation.status == "unknown"
+                assert operation.status is OperationStatus.UNKNOWN
 
         finally:
             await engine.dispose()
@@ -1646,6 +1703,7 @@ def test_postgres_outbox_mark_sent() -> None:
         try:
             event_id = uuid4()
             other_id = uuid4()
+            claim_token = uuid4()
 
             async with factory.begin() as session:
                 session.add_all(
@@ -1654,7 +1712,9 @@ def test_postgres_outbox_mark_sent() -> None:
                             id=event_id,
                             event_type="ticket_purchased",
                             payload={"message": "Test notification"},
-                            status="pending",
+                            status=OutboxStatus.PROCESSING,
+                            claim_token=claim_token,
+                            locked_until=datetime.now(UTC) + timedelta(minutes=5),
                             created_at=datetime.now(UTC),
                         ),
                         Outbox(
@@ -1668,7 +1728,13 @@ def test_postgres_outbox_mark_sent() -> None:
                 )
 
             store = PostgresOutboxStore(factory)
-            await store.mark_sent(event_id)
+            assert (
+                await store.mark_sent(
+                    event_id,
+                    claim_token=claim_token,
+                )
+                is True
+            )
 
             async with factory() as session:
                 sent_event = await session.get(Outbox, event_id)
@@ -1680,8 +1746,302 @@ def test_postgres_outbox_mark_sent() -> None:
                 assert sent_event.status == "sent"
                 assert other_event.status == "pending"
 
+                assert sent_event.status is OutboxStatus.SENT
+                assert sent_event.claim_token is None
+                assert sent_event.locked_until is None
+                assert other_event.status is OutboxStatus.PENDING
+
         finally:
             await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_workers_do_not_duplicate() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            event_id = uuid4()
+            ticket_id = str(uuid4())
+
+            async with factory.begin() as session:
+                session.add(
+                    Outbox(
+                        id=event_id,
+                        event_type=OutboxEventType.TICKET_PURCHASED,
+                        payload={
+                            "message": "Test notification",
+                            "ticket_id": ticket_id,
+                        },
+                        status=OutboxStatus.PENDING,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def send_a(**kwargs: str) -> None:
+                started.set()
+                await release.wait()
+
+            sender_a = SimpleNamespace(
+                send=AsyncMock(side_effect=send_a),
+            )
+            sender_b = SimpleNamespace(
+                send=AsyncMock(),
+            )
+
+            worker_a = OutboxWorker(
+                store=PostgresOutboxStore(factory),
+                sender=sender_a,
+                batch_size=1,
+            )
+            worker_b = OutboxWorker(
+                store=PostgresOutboxStore(factory),
+                sender=sender_b,
+                batch_size=1,
+            )
+
+            task_a = asyncio.create_task(worker_a.run_once())
+
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+
+                result_b = await asyncio.wait_for(
+                    worker_b.run_once(),
+                    timeout=5,
+                )
+            finally:
+                release.set()
+                try:
+                    result_a = await asyncio.wait_for(task_a, timeout=5)
+                finally:
+                    if not task_a.done():
+                        task_a.cancel()
+                        await asyncio.gather(
+                            task_a,
+                            return_exceptions=True,
+                        )
+
+            sender_a.send.assert_awaited_once_with(
+                message="Test notification",
+                reference_id=ticket_id,
+                idempotency_key=str(event_id),
+            )
+
+            sender_b.send.assert_not_awaited()
+
+            assert result_a == 1
+            assert result_b == 0
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.SENT
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_claim_lifecycle() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            event_id = uuid4()
+            sent_id = uuid4()
+
+            async with factory.begin() as session:
+                session.add_all(
+                    [
+                        Outbox(
+                            id=event_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Pending notification"},
+                            status=OutboxStatus.PENDING,
+                            created_at=datetime.now(UTC),
+                        ),
+                        Outbox(
+                            id=sent_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Sent notification"},
+                            status=OutboxStatus.SENT,
+                            created_at=datetime.now(UTC),
+                        ),
+                    ]
+                )
+
+            store_a = PostgresOutboxStore(factory)
+            store_b = PostgresOutboxStore(factory)
+
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    store_a.claim_next(lease_seconds=60),
+                    store_b.claim_next(lease_seconds=60),
+                ),
+                timeout=5,
+            )
+
+            claimed = [item for item in results if item is not None]
+
+            assert len(claimed) == 1
+
+            first = claimed[0]
+
+            assert first.id == event_id
+            assert first.status is OutboxStatus.PROCESSING
+            assert first.claim_token is not None
+            assert first.locked_until is not None
+            assert first.attempt_count == 1
+
+            old_token = first.claim_token
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.attempt_count == 1
+
+            assert (
+                await store_b.claim_next(
+                    lease_seconds=60,
+                )
+                is None
+            )
+
+            async with factory.begin() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.attempt_count == 1
+
+                await session.execute(
+                    update(Outbox)
+                    .where(Outbox.id == event_id)
+                    .values(
+                        locked_until=datetime.now(UTC) - timedelta(seconds=1),
+                    )
+                )
+
+            assert (
+                await store_a.mark_sent(
+                    event_id,
+                    claim_token=old_token,
+                )
+                is False
+            )
+
+            recovered = await store_b.claim_next(
+                lease_seconds=60,
+            )
+
+            assert recovered is not None
+            assert recovered.id == event_id
+            assert recovered.status is OutboxStatus.PROCESSING
+            assert recovered.claim_token is not None
+            assert recovered.claim_token != old_token
+            assert recovered.attempt_count == 2
+
+            assert (
+                await store_a.mark_sent(
+                    event_id,
+                    claim_token=old_token,
+                )
+                is False
+            )
+
+            assert (
+                await store_b.mark_sent(
+                    event_id,
+                    claim_token=recovered.claim_token,
+                )
+                is True
+            )
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.SENT
+                assert saved.claim_token is None
+                assert saved.locked_until is None
+                assert saved.attempt_count == 2
+
+                previously_sent = await session.get(
+                    Outbox,
+                    sent_id,
+                )
+
+                assert previously_sent is not None
+                assert previously_sent.status is OutboxStatus.SENT
+                assert previously_sent.attempt_count == 0
+
+            assert (
+                await store_b.mark_sent(
+                    event_id,
+                    claim_token=recovered.claim_token,
+                )
+                is False
+            )
+
+            assert (
+                await store_a.claim_next(
+                    lease_seconds=60,
+                )
+                is None
+            )
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
 
     asyncio.run(scenario())
 
@@ -2137,10 +2497,12 @@ def test_postgres_expired_success_releases_key_but_keeps_ticket_and_outbox() -> 
 
                 assert operation is not None
                 assert operation.status == "success"
+                assert operation.status is OperationStatus.SUCCESS
                 assert operation.idempotency_key is None
 
                 assert ticket is not None
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert outbox_count == 1
 
         finally:
@@ -2231,13 +2593,1189 @@ def test_postgres_custom_idempotency_ttl_48_hours() -> None:
 
                 assert operation is not None
                 assert operation.status == "success"
+                assert operation.status is OperationStatus.SUCCESS
                 assert operation.idempotency_key is None
 
                 assert ticket is not None
                 assert ticket.status == "active"
+                assert ticket.status is TicketStatus.ACTIVE
                 assert outbox_count == 1
 
         finally:
             await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_sync_status_round_trip() -> None:
+
+    async def scenario() -> None:
+        engine, factory, _ = await prepare_database()
+
+        try:
+            now = datetime.now(UTC)
+
+            async with factory() as session:
+                repository = PostgresSyncStateRepository(session)
+
+                statement = (
+                    insert(SyncState)
+                    .values(
+                        id=1,
+                        sync_status=SyncStatus.NEVER_RUN,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=[SyncState.id],
+                        set_={
+                            "sync_status": SyncStatus.NEVER_RUN,
+                            "updated_at": now,
+                        },
+                    )
+                )
+
+                await session.execute(statement)
+
+                query = select(SyncState.sync_status).where(SyncState.id == 1)
+
+                assert await session.scalar(query) is SyncStatus.NEVER_RUN
+
+                lease = await repository.try_start(
+                    now=now,
+                    stale_before=now - timedelta(minutes=5),
+                )
+
+                assert lease is not None
+                assert await session.scalar(query) is SyncStatus.RUNNING
+
+                assert await repository.finish_success(
+                    lease=lease,
+                    now=now,
+                    newest_changed_at=None,
+                )
+
+                assert await session.scalar(query) is SyncStatus.SUCCESS
+
+                lease = await repository.try_start(
+                    now=now,
+                    stale_before=now - timedelta(minutes=5),
+                )
+
+                assert lease is not None
+
+                assert await repository.finish_failure(
+                    lease=lease,
+                    now=now,
+                    error="Test synchronization error",
+                )
+
+                assert await session.scalar(query) is SyncStatus.FAILED
+
+                await session.rollback()
+
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_unknown_event_type() -> None:
+    async def scenario() -> None:
+        engine, factory, _ = await prepare_database()
+
+        try:
+            event_id = uuid4()
+
+            async with factory() as session:
+                session.add(
+                    Outbox(
+                        id=event_id,
+                        event_type="unknown_event",
+                        payload={},
+                        status=OutboxStatus.PENDING,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+
+                await session.flush()
+                session.expunge_all()
+
+                outbox_event = await session.get(Outbox, event_id)
+
+                assert outbox_event is not None
+                assert outbox_event.event_type == "unknown_event"
+                assert type(outbox_event.event_type) is str
+                assert outbox_event.status is OutboxStatus.PENDING
+
+                await session.rollback()
+
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_event_status_round_trip() -> None:
+
+    async def scenario() -> None:
+        engine, factory, event_id = await prepare_database()
+
+        try:
+            async with factory() as session:
+                for value, expected in (
+                    ("new", EventStatus.NEW),
+                    ("published", EventStatus.PUBLISHED),
+                    ("finished", EventStatus("finished")),
+                    ("registration_closed", EventStatus("registration_closed")),
+                    ("future_status", "future_status"),
+                ):
+                    await session.execute(
+                        update(Event).where(Event.id == event_id).values(status=value)
+                    )
+
+                    actual = await session.scalar(
+                        select(Event.status).where(Event.id == event_id)
+                    )
+
+                    assert actual == expected
+                    assert type(actual) is type(expected)
+
+                await session.rollback()
+
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_recovers_after_worker_stop() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            event_id = uuid4()
+            ticket_id = str(uuid4())
+            message = "Test notification"
+
+            async with factory.begin() as session:
+                session.add(
+                    Outbox(
+                        id=event_id,
+                        event_type=OutboxEventType.TICKET_PURCHASED,
+                        payload={
+                            "message": message,
+                            "ticket_id": ticket_id,
+                        },
+                        status=OutboxStatus.PENDING,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+
+            started = asyncio.Event()
+            cancelled = asyncio.Event()
+
+            async def interrupted_send(**kwargs: str) -> None:
+                started.set()
+
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+            sender_a = AsyncMock()
+            sender_a.send = AsyncMock(
+                side_effect=interrupted_send,
+            )
+
+            sender_b = AsyncMock()
+            sender_b.send = AsyncMock()
+
+            worker_a = OutboxWorker(
+                store=PostgresOutboxStore(factory),
+                sender=sender_a,
+                batch_size=1,
+            )
+
+            worker_b = OutboxWorker(
+                store=PostgresOutboxStore(factory),
+                sender=sender_b,
+                batch_size=1,
+            )
+
+            worker_a.start()
+
+            try:
+                await asyncio.wait_for(
+                    started.wait(),
+                    timeout=5,
+                )
+            finally:
+                await asyncio.wait_for(
+                    worker_a.stop(),
+                    timeout=5,
+                )
+
+            assert cancelled.is_set()
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PROCESSING
+                assert saved.claim_token is not None
+                assert saved.locked_until is not None
+
+            assert await worker_b.run_once() == 0
+            sender_b.send.assert_not_awaited()
+
+            async with factory.begin() as session:
+                await session.execute(
+                    update(Outbox)
+                    .where(Outbox.id == event_id)
+                    .values(
+                        locked_until=datetime.now(UTC) - timedelta(seconds=1),
+                    )
+                )
+
+            assert await worker_b.run_once() == 1
+
+            sender_a.send.assert_awaited_once_with(
+                message=message,
+                reference_id=ticket_id,
+                idempotency_key=str(event_id),
+            )
+
+            sender_b.send.assert_awaited_once_with(
+                message=message,
+                reference_id=ticket_id,
+                idempotency_key=str(event_id),
+            )
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.SENT
+                assert saved.claim_token is None
+                assert saved.locked_until is None
+
+            assert await worker_b.run_once() == 0
+            assert sender_b.send.await_count == 1
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_claim_respects_retry_schedule() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            now = datetime.now(UTC)
+            delayed_id = uuid4()
+            ready_id = uuid4()
+            retry_at = now + timedelta(hours=1)
+
+            async with factory.begin() as session:
+                session.add_all(
+                    [
+                        Outbox(
+                            id=delayed_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Delayed notification"},
+                            status=OutboxStatus.PENDING,
+                            created_at=now - timedelta(minutes=1),
+                            attempt_count=1,
+                            next_attempt_at=retry_at,
+                            last_error="Temporary failure",
+                        ),
+                        Outbox(
+                            id=ready_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Ready notification"},
+                            status=OutboxStatus.PENDING,
+                            created_at=now,
+                        ),
+                    ]
+                )
+
+            store = PostgresOutboxStore(factory)
+
+            first = await store.claim_next(lease_seconds=60)
+
+            assert first is not None
+            assert first.id == ready_id
+            assert first.attempt_count == 1
+
+            assert await store.claim_next(lease_seconds=60) is None
+
+            async with factory() as session:
+                delayed = await session.get(Outbox, delayed_id)
+
+                assert delayed is not None
+                assert delayed.status is OutboxStatus.PENDING
+                assert delayed.attempt_count == 1
+                assert delayed.next_attempt_at == retry_at
+                assert delayed.claim_token is None
+
+            async with factory.begin() as session:
+                await session.execute(
+                    update(Outbox)
+                    .where(Outbox.id == delayed_id)
+                    .values(
+                        next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+                    )
+                )
+
+            recovered = await store.claim_next(lease_seconds=60)
+
+            assert recovered is not None
+            assert recovered.id == delayed_id
+            assert recovered.status is OutboxStatus.PROCESSING
+            assert recovered.attempt_count == 2
+            assert recovered.next_attempt_at is None
+            assert recovered.claim_token is not None
+
+            async with factory() as session:
+                saved = await session.get(Outbox, delayed_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PROCESSING
+                assert saved.attempt_count == 2
+                assert saved.next_attempt_at is None
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_records_retry_failure() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            event_id = uuid4()
+
+            async with factory.begin() as session:
+                session.add(
+                    Outbox(
+                        id=event_id,
+                        event_type=OutboxEventType.TICKET_PURCHASED,
+                        payload={"message": "Retry notification"},
+                        status=OutboxStatus.PENDING,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+
+            store = PostgresOutboxStore(factory)
+
+            claimed = await store.claim_next(lease_seconds=60)
+
+            assert claimed is not None
+            assert claimed.claim_token is not None
+            assert claimed.attempt_count == 1
+
+            token = claimed.claim_token
+
+            assert (
+                await store.record_failure(
+                    event_id,
+                    claim_token=uuid4(),
+                    error="Stale owner",
+                    retry_delay_seconds=30,
+                )
+                is False
+            )
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PROCESSING
+                assert saved.claim_token == token
+                assert saved.attempt_count == 1
+                assert saved.last_error is None
+
+                before = await session.scalar(select(func.clock_timestamp()))
+
+            assert (
+                await store.record_failure(
+                    event_id,
+                    claim_token=token,
+                    error="Temporary failure",
+                    retry_delay_seconds=30,
+                )
+                is True
+            )
+
+            async with factory() as session:
+                after = await session.scalar(select(func.clock_timestamp()))
+
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PENDING
+                assert saved.attempt_count == 1
+                assert saved.last_error == "Temporary failure"
+                assert saved.claim_token is None
+                assert saved.locked_until is None
+                assert saved.next_attempt_at is not None
+
+                assert (
+                    before + timedelta(seconds=30)
+                    <= saved.next_attempt_at
+                    <= after + timedelta(seconds=30)
+                )
+
+                scheduled_at = saved.next_attempt_at
+
+            assert (
+                await store.record_failure(
+                    event_id,
+                    claim_token=token,
+                    error="Repeated failure",
+                    retry_delay_seconds=60,
+                )
+                is False
+            )
+
+            assert await store.claim_next(lease_seconds=60) is None
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PENDING
+                assert saved.attempt_count == 1
+                assert saved.next_attempt_at == scheduled_at
+                assert saved.last_error == "Temporary failure"
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_records_terminal_failure() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            event_id = uuid4()
+            payload = {"message": "Terminal failure notification"}
+
+            async with factory.begin() as session:
+                session.add(
+                    Outbox(
+                        id=event_id,
+                        event_type=OutboxEventType.TICKET_PURCHASED,
+                        payload=payload,
+                        status=OutboxStatus.PENDING,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+
+            store_a = PostgresOutboxStore(factory)
+            store_b = PostgresOutboxStore(factory)
+
+            first = await store_a.claim_next(lease_seconds=60)
+
+            assert first is not None
+            assert first.claim_token is not None
+            assert first.attempt_count == 1
+
+            old_token = first.claim_token
+
+            async with factory.begin() as session:
+                await session.execute(
+                    update(Outbox)
+                    .where(Outbox.id == event_id)
+                    .values(
+                        locked_until=datetime.now(UTC) - timedelta(seconds=1),
+                    )
+                )
+
+            assert (
+                await store_a.record_failure(
+                    event_id,
+                    claim_token=old_token,
+                    error="Expired owner",
+                    retry_delay_seconds=None,
+                )
+                is False
+            )
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PROCESSING
+                assert saved.claim_token == old_token
+                assert saved.attempt_count == 1
+                assert saved.last_error is None
+
+            recovered = await store_b.claim_next(
+                lease_seconds=60,
+            )
+
+            assert recovered is not None
+            assert recovered.claim_token is not None
+            assert recovered.claim_token != old_token
+            assert recovered.attempt_count == 2
+
+            assert (
+                await store_a.record_failure(
+                    event_id,
+                    claim_token=old_token,
+                    error="Stale owner",
+                    retry_delay_seconds=None,
+                )
+                is False
+            )
+
+            assert (
+                await store_b.record_failure(
+                    event_id,
+                    claim_token=recovered.claim_token,
+                    error="Invalid payload",
+                    retry_delay_seconds=None,
+                )
+                is True
+            )
+
+            assert (
+                await store_b.claim_next(
+                    lease_seconds=60,
+                )
+                is None
+            )
+
+            assert (
+                await store_b.record_failure(
+                    event_id,
+                    claim_token=recovered.claim_token,
+                    error="Repeated failure",
+                    retry_delay_seconds=30,
+                )
+                is False
+            )
+
+            assert (
+                await store_b.mark_sent(
+                    event_id,
+                    claim_token=recovered.claim_token,
+                )
+                is False
+            )
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.FAILED
+                assert saved.payload == payload
+                assert saved.attempt_count == 2
+                assert saved.last_error == "Invalid payload"
+                assert saved.next_attempt_at is None
+                assert saved.claim_token is None
+                assert saved.locked_until is None
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_exhausted_retry_recovery() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            now = datetime.now(UTC)
+
+            expired_id = uuid4()
+            pending_id = uuid4()
+            active_id = uuid4()
+            ready_id = uuid4()
+
+            active_token = uuid4()
+
+            async with factory.begin() as session:
+                session.add_all(
+                    [
+                        Outbox(
+                            id=expired_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Expired final attempt"},
+                            status=OutboxStatus.PROCESSING,
+                            created_at=now - timedelta(minutes=4),
+                            attempt_count=5,
+                            claim_token=uuid4(),
+                            locked_until=now - timedelta(minutes=1),
+                        ),
+                        Outbox(
+                            id=pending_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Exhausted pending event"},
+                            status=OutboxStatus.PENDING,
+                            created_at=now - timedelta(minutes=3),
+                            attempt_count=5,
+                        ),
+                        Outbox(
+                            id=active_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Active final attempt"},
+                            status=OutboxStatus.PROCESSING,
+                            created_at=now - timedelta(minutes=2),
+                            attempt_count=5,
+                            claim_token=active_token,
+                            locked_until=now + timedelta(hours=1),
+                        ),
+                        Outbox(
+                            id=ready_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Ready notification"},
+                            status=OutboxStatus.PENDING,
+                            created_at=now,
+                            attempt_count=4,
+                        ),
+                    ]
+                )
+
+            store = PostgresOutboxStore(factory)
+
+            claimed = await store.claim_next(
+                lease_seconds=60,
+            )
+
+            assert claimed is not None
+            assert claimed.id == ready_id
+            assert claimed.attempt_count == 5
+            assert claimed.claim_token is not None
+
+            assert (
+                await store.claim_next(
+                    lease_seconds=60,
+                )
+                is None
+            )
+
+            async with factory() as session:
+                for event_id in (expired_id, pending_id):
+                    saved = await session.get(Outbox, event_id)
+
+                    assert saved is not None
+                    assert saved.status is OutboxStatus.FAILED
+                    assert saved.attempt_count == 5
+                    assert saved.last_error == "retry_limit_exhausted"
+                    assert saved.next_attempt_at is None
+                    assert saved.claim_token is None
+                    assert saved.locked_until is None
+
+                active = await session.get(Outbox, active_id)
+
+                assert active is not None
+                assert active.status is OutboxStatus.PROCESSING
+                assert active.attempt_count == 5
+                assert active.claim_token == active_token
+                assert active.locked_until == now + timedelta(hours=1)
+                assert active.last_error is None
+
+            assert (
+                await store.mark_sent(
+                    active_id,
+                    claim_token=active_token,
+                )
+                is True
+            )
+
+            assert (
+                await store.mark_sent(
+                    ready_id,
+                    claim_token=claimed.claim_token,
+                )
+                is True
+            )
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_exhausted_recovery_batch_and_locks() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            now = datetime.now(UTC)
+            event_ids = [uuid4() for _ in range(103)]
+
+            async with factory.begin() as session:
+                session.add_all(
+                    [
+                        Outbox(
+                            id=event_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={"message": "Exhausted notification"},
+                            status=OutboxStatus.PROCESSING,
+                            created_at=now + timedelta(seconds=index),
+                            attempt_count=5,
+                            claim_token=uuid4(),
+                            locked_until=now - timedelta(minutes=1),
+                        )
+                        for index, event_id in enumerate(event_ids)
+                    ]
+                )
+
+            store_a = PostgresOutboxStore(factory)
+            store_b = PostgresOutboxStore(factory)
+
+            async def count_status(status: OutboxStatus) -> int:
+                async with factory() as session:
+                    return await session.scalar(
+                        select(func.count())
+                        .select_from(Outbox)
+                        .where(Outbox.status == status)
+                    )
+
+            async with factory.begin() as locking_session:
+                locked_id = await locking_session.scalar(
+                    select(Outbox.id).where(Outbox.id == event_ids[0]).with_for_update()
+                )
+
+                assert locked_id == event_ids[0]
+
+                result = await asyncio.wait_for(
+                    store_a.claim_next(lease_seconds=60),
+                    timeout=5,
+                )
+
+                assert result is None
+
+                assert await count_status(OutboxStatus.FAILED) == 100
+                assert await count_status(OutboxStatus.PROCESSING) == 3
+
+                results = await asyncio.wait_for(
+                    asyncio.gather(
+                        store_a.claim_next(lease_seconds=60),
+                        store_b.claim_next(lease_seconds=60),
+                    ),
+                    timeout=5,
+                )
+
+                assert results == [None, None]
+
+                assert await count_status(OutboxStatus.FAILED) == 102
+                assert await count_status(OutboxStatus.PROCESSING) == 1
+
+                async with factory() as session:
+                    locked = await session.get(
+                        Outbox,
+                        event_ids[0],
+                    )
+
+                    assert locked is not None
+                    assert locked.status is OutboxStatus.PROCESSING
+                    assert locked.attempt_count == 5
+
+            assert (
+                await store_a.claim_next(
+                    lease_seconds=60,
+                )
+                is None
+            )
+
+            assert await count_status(OutboxStatus.FAILED) == 103
+            assert await count_status(OutboxStatus.PROCESSING) == 0
+
+            async with factory() as session:
+                events = (await session.scalars(select(Outbox))).all()
+
+                assert len(events) == 103
+
+                for saved in events:
+                    assert saved.status is OutboxStatus.FAILED
+                    assert saved.attempt_count == 5
+                    assert saved.last_error == "retry_limit_exhausted"
+                    assert saved.claim_token is None
+                    assert saved.locked_until is None
+                    assert saved.next_attempt_at is None
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_postgres_outbox_worker_retry_lifecycle() -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(get_safe_test_url())
+        schema = f"test_outbox_{uuid4().hex}"
+
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(CreateSchema(schema))
+
+            isolated_engine = engine.execution_options(
+                schema_translate_map={None: schema},
+            )
+
+            async with isolated_engine.begin() as connection:
+                await connection.run_sync(Outbox.__table__.create)
+
+            factory = async_sessionmaker(
+                isolated_engine,
+                expire_on_commit=False,
+            )
+
+            event_id = uuid4()
+            ticket_id = str(uuid4())
+            message = "Retry lifecycle notification"
+
+            async with factory.begin() as session:
+                session.add(
+                    Outbox(
+                        id=event_id,
+                        event_type=OutboxEventType.TICKET_PURCHASED,
+                        payload={
+                            "message": message,
+                            "ticket_id": ticket_id,
+                        },
+                        status=OutboxStatus.PENDING,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+
+            store = PostgresOutboxStore(factory)
+
+            sender = SimpleNamespace(
+                send=AsyncMock(
+                    side_effect=RuntimeError("Capashino unavailable"),
+                ),
+            )
+
+            worker = OutboxWorker(
+                store=store,
+                sender=sender,
+                batch_size=10,
+            )
+
+            delays = [30, 60, 120, 240, None]
+
+            for attempt, delay in enumerate(delays, start=1):
+                async with factory() as session:
+                    before = await session.scalar(select(func.clock_timestamp()))
+
+                assert await worker.run_once() == 1
+                assert sender.send.await_count == attempt
+
+                async with factory() as session:
+                    after = await session.scalar(select(func.clock_timestamp()))
+
+                    saved = await session.get(Outbox, event_id)
+
+                    assert saved is not None
+                    assert saved.attempt_count == attempt
+                    assert saved.last_error == "notification_send_failed"
+                    assert saved.claim_token is None
+                    assert saved.locked_until is None
+
+                    if delay is None:
+                        assert saved.status is OutboxStatus.FAILED
+                        assert saved.next_attempt_at is None
+                    else:
+                        assert saved.status is OutboxStatus.PENDING
+                        assert saved.next_attempt_at is not None
+
+                        assert (
+                            before + timedelta(seconds=delay)
+                            <= saved.next_attempt_at
+                            <= after + timedelta(seconds=delay)
+                        )
+
+                assert await worker.run_once() == 0
+                assert sender.send.await_count == attempt
+
+                if delay is not None:
+                    async with factory.begin() as session:
+                        await session.execute(
+                            update(Outbox)
+                            .where(Outbox.id == event_id)
+                            .values(
+                                next_attempt_at=datetime.now(UTC)
+                                - timedelta(seconds=1),
+                            )
+                        )
+
+            assert await worker.run_once() == 0
+            assert sender.send.await_count == 5
+
+            for sent_call in sender.send.await_args_list:
+                assert sent_call.kwargs == {
+                    "message": message,
+                    "reference_id": ticket_id,
+                    "idempotency_key": str(event_id),
+                }
+
+            async def redrive(target_id: UUID) -> bool:
+                async with factory.begin() as session:
+                    result = await session.execute(
+                        update(Outbox)
+                        .where(
+                            Outbox.id == target_id,
+                            Outbox.status == OutboxStatus.FAILED,
+                            Outbox.last_error.in_(
+                                (
+                                    "notification_send_failed",
+                                    "retry_limit_exhausted",
+                                )
+                            ),
+                        )
+                        .values(
+                            status=OutboxStatus.PENDING,
+                            attempt_count=0,
+                            next_attempt_at=None,
+                            claim_token=None,
+                            locked_until=None,
+                        )
+                        .returning(Outbox.id)
+                    )
+
+                    return result.scalar_one_or_none() is not None
+
+            assert await redrive(uuid4()) is False
+            assert await redrive(event_id) is True
+            assert await redrive(event_id) is False
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.PENDING
+                assert saved.attempt_count == 0
+                assert saved.next_attempt_at is None
+                assert saved.claim_token is None
+                assert saved.locked_until is None
+                assert saved.last_error == "notification_send_failed"
+                assert saved.payload == {
+                    "message": message,
+                    "ticket_id": ticket_id,
+                }
+
+            sender.send.side_effect = None
+            sender.send.return_value = None
+
+            assert await worker.run_once() == 1
+            assert sender.send.await_count == 6
+
+            sender.send.assert_awaited_with(
+                message=message,
+                reference_id=ticket_id,
+                idempotency_key=str(event_id),
+            )
+
+            async with factory() as session:
+                saved = await session.get(Outbox, event_id)
+
+                assert saved is not None
+                assert saved.status is OutboxStatus.SENT
+                assert saved.attempt_count == 1
+                assert saved.claim_token is None
+                assert saved.locked_until is None
+                assert saved.next_attempt_at is None
+
+                total = await session.scalar(select(func.count()).select_from(Outbox))
+
+                assert total == 1
+
+            assert await redrive(event_id) is False
+            assert await worker.run_once() == 0
+            assert sender.send.await_count == 6
+
+            for error, allowed in (
+                ("invalid_payload", False),
+                ("unknown_event_type", False),
+                ("retry_limit_exhausted", True),
+            ):
+                target_id = uuid4()
+
+                async with factory.begin() as session:
+                    session.add(
+                        Outbox(
+                            id=target_id,
+                            event_type=OutboxEventType.TICKET_PURCHASED,
+                            payload={
+                                "message": message,
+                                "ticket_id": ticket_id,
+                            },
+                            status=OutboxStatus.FAILED,
+                            created_at=datetime.now(UTC),
+                            attempt_count=5,
+                            last_error=error,
+                        )
+                    )
+
+                assert await redrive(target_id) is allowed
+
+                async with factory() as session:
+                    saved = await session.get(Outbox, target_id)
+
+                    assert saved is not None
+                    assert saved.last_error == error
+                    assert saved.claim_token is None
+                    assert saved.locked_until is None
+                    assert saved.next_attempt_at is None
+
+                    if allowed:
+                        assert saved.status is OutboxStatus.PENDING
+                        assert saved.attempt_count == 0
+                    else:
+                        assert saved.status is OutboxStatus.FAILED
+                        assert saved.attempt_count == 5
+
+        finally:
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        DropSchema(schema, cascade=True, if_exists=True)
+                    )
+            finally:
+                await engine.dispose()
 
     asyncio.run(scenario())

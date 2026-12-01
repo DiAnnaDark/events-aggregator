@@ -14,7 +14,21 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums import (
+    EventStatus,
+    OperationStatus,
+    OperationType,
+    OutboxEventType,
+    OutboxStatus,
+    SyncStatus,
+    TicketStatus,
+)
 from app.infrastructure.db.base import Base
+from app.infrastructure.db.enum_types import (
+    EnumText,
+    EventStatusText,
+    OutboxEventTypeText,
+)
 
 
 class Place(Base):
@@ -68,7 +82,7 @@ class Event(Base):
         nullable=False,
     )
 
-    status: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[EventStatus | str] = mapped_column(EventStatusText(), nullable=False)
 
     number_of_visitors: Mapped[int] = mapped_column(
         Integer,
@@ -128,7 +142,7 @@ class Ticket(Base):
     last_name: Mapped[str] = mapped_column(Text, nullable=False)
     email: Mapped[str] = mapped_column(Text, nullable=False)
     seat: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[TicketStatus] = mapped_column(EnumText(TicketStatus), nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -174,8 +188,8 @@ class TicketOperation(Base):
         nullable=False,
     )
 
-    operation_type: Mapped[str] = mapped_column(
-        Text,
+    operation_type: Mapped[OperationType] = mapped_column(
+        EnumText(OperationType),
         nullable=False,
     )
 
@@ -190,8 +204,8 @@ class TicketOperation(Base):
         nullable=False,
     )
 
-    status: Mapped[str] = mapped_column(
-        Text,
+    status: Mapped[OperationStatus] = mapped_column(
+        EnumText(OperationStatus),
         nullable=False,
     )
 
@@ -250,8 +264,8 @@ class SyncState(Base):
         nullable=True,
     )
 
-    sync_status: Mapped[str] = mapped_column(
-        Text,
+    sync_status: Mapped[SyncStatus] = mapped_column(
+        EnumText(SyncStatus),
         nullable=False,
     )
 
@@ -281,8 +295,39 @@ class Outbox(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'sent')",
+            "status IN ('pending', 'processing', 'sent', 'failed')",
             name="ck_outbox_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_outbox_attempt_count",
+        ),
+        CheckConstraint(
+            "status = 'pending' OR next_attempt_at IS NULL",
+            name="ck_outbox_next_attempt",
+        ),
+        CheckConstraint(
+            "status <> 'failed' OR last_error IS NOT NULL",
+            name="ck_outbox_failed_error",
+        ),
+        CheckConstraint(
+            "(status = 'processing' AND claim_token IS NOT NULL "
+            "AND locked_until IS NOT NULL) OR "
+            "(status <> 'processing' AND claim_token IS NULL "
+            "AND locked_until IS NULL)",
+            name="ck_outbox_claim",
+        ),
+        Index(
+            "ix_outbox_pending_next_attempt",
+            "next_attempt_at",
+            "created_at",
+            "id",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_outbox_processing_locked_until",
+            "locked_until",
+            postgresql_where=text("status = 'processing'"),
         ),
         Index(
             "ix_outbox_pending_created_at_id",
@@ -294,8 +339,8 @@ class Outbox(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
 
-    event_type: Mapped[str] = mapped_column(
-        Text,
+    event_type: Mapped[OutboxEventType | str] = mapped_column(
+        OutboxEventTypeText(),
         nullable=False,
     )
 
@@ -304,8 +349,8 @@ class Outbox(Base):
         nullable=False,
     )
 
-    status: Mapped[str] = mapped_column(
-        Text,
+    status: Mapped[OutboxStatus] = mapped_column(
+        EnumText(OutboxStatus),
         nullable=False,
         server_default="pending",
     )
@@ -313,4 +358,29 @@ class Outbox(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
+    )
+
+    claim_token: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+    )
+
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    last_error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
     )

@@ -117,25 +117,58 @@ def test_missing_provider_returns_503() -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider_error", "expected_status"),
+    ("provider_error", "expected_status", "expected_detail"),
     [
-        (httpx.ReadTimeout("Provider timeout"), 504),
-        (httpx.ConnectError("Connection failed"), 502),
-        (make_http_error(404), 404),
-        (make_http_error(500), 502),
-        (ValueError("Invalid provider response"), 502),
+        (
+            httpx.ReadTimeout("Provider timeout"),
+            504,
+            "Events Provider timeout",
+        ),
+        (
+            httpx.ConnectError("Connection failed"),
+            502,
+            "Events Provider is unavailable",
+        ),
+        (
+            make_http_error(404),
+            404,
+            "Event not found in Events Provider",
+        ),
+        (
+            make_http_error(500),
+            502,
+            "Events Provider returned an error",
+        ),
+        (
+            ValueError("Invalid provider response"),
+            502,
+            "Events Provider is unavailable",
+        ),
     ],
 )
 def test_provider_errors_are_handled(
     provider_error: Exception,
     expected_status: int,
+    expected_detail: str,
 ) -> None:
-    application, _, _ = make_app(provider_error=provider_error)
+    application, _, provider_seats = make_app(
+        provider_error=provider_error,
+    )
+
+    provider = SimpleNamespace(seats=provider_seats)
+    service = SeatsService(provider)
+
+    application.dependency_overrides[get_seats_service] = lambda: service
 
     with TestClient(application) as client:
         response = client.get(f"/api/events/{EVENT_ID}/seats")
 
     assert response.status_code == expected_status
+    assert response.json() == {"detail": expected_detail}
+
+    provider_seats.assert_awaited_once_with(
+        event_id=EVENT_ID,
+    )
 
 
 def test_invalid_event_uuid_returns_422() -> None:

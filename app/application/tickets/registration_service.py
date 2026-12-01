@@ -7,7 +7,9 @@ from uuid import UUID, uuid4
 import httpx
 
 from app.application.events.schemas import EventDetail
+from app.application.events.seats_service import SeatsLookupError
 from app.application.tickets.schemas import TicketCreate
+from app.core.enums import EventStatus, OperationStatus
 
 
 def utc_now() -> datetime:
@@ -48,7 +50,7 @@ class RegistrationProvider(Protocol):
 class RegistrationSnapshot(Protocol):
     registration_id: UUID
     request_fingerprint: str
-    status: str
+    status: OperationStatus
 
 
 class RegistrationStore(Protocol):
@@ -171,7 +173,7 @@ class TicketRegistrationService:
                 "Idempotency key is already used for different data"
             )
 
-        if existing.status == "success":
+        if existing.status == OperationStatus.SUCCESS:
             return existing.registration_id
 
         raise RegistrationStateError("Registration with this key is not yet confirmed")
@@ -192,7 +194,7 @@ class TicketRegistrationService:
         if event is None:
             raise EventNotFound("Event not found")
 
-        if event.status != "published":
+        if event.status != EventStatus.PUBLISHED:
             raise RegistrationUnavailable("Event is not available for registration")
 
         now = self._clock()
@@ -202,7 +204,7 @@ class TicketRegistrationService:
 
         try:
             available_seats = await self._seats.get_available_seats(request.event_id)
-        except (httpx.HTTPError, ValueError) as error:
+        except (SeatsLookupError, httpx.HTTPError, ValueError) as error:
             raise SeatLookupUnavailable("Unable to check available seats") from error
 
         if request.seat not in available_seats:

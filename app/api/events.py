@@ -3,7 +3,6 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -12,7 +11,14 @@ from app.application.events.schemas import (
     EventPage,
     EventSeats,
 )
-from app.application.events.seats_service import SeatsService
+from app.application.events.seats_service import (
+    SeatsEventNotFound,
+    SeatsLookupTimeout,
+    SeatsProviderError,
+    SeatsProviderUnavailable,
+    SeatsService,
+)
+from app.core.enums import EventStatus
 from app.infrastructure.db.event_read_repository import (
     PostgresEventReadRepository,
 )
@@ -133,7 +139,7 @@ async def get_event_seats(
             detail="Event not found",
         )
 
-    if event.status != "published":
+    if event.status != EventStatus.PUBLISHED:
         raise HTTPException(
             status_code=409,
             detail="Event is not published",
@@ -142,25 +148,25 @@ async def get_event_seats(
     try:
         seats = await seats_service.get_available_seats(event_id)
 
-    except httpx.TimeoutException as error:
+    except SeatsLookupTimeout as error:
         raise HTTPException(
             status_code=504,
             detail="Events Provider timeout",
         ) from error
 
-    except httpx.HTTPStatusError as error:
-        if error.response.status_code == 404:
-            raise HTTPException(
-                status_code=404,
-                detail="Event not found in Events Provider",
-            ) from error
+    except SeatsEventNotFound as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Event not found in Events Provider",
+        ) from error
 
+    except SeatsProviderError as error:
         raise HTTPException(
             status_code=502,
             detail="Events Provider returned an error",
         ) from error
 
-    except (httpx.RequestError, ValueError) as error:
+    except SeatsProviderUnavailable as error:
         raise HTTPException(
             status_code=502,
             detail="Events Provider is unavailable",
